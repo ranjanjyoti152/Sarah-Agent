@@ -30,11 +30,35 @@ function mapVoiceAssistantState(state: string): SarahOrbState {
 }
 
 export function AudioVisualizer({ className, ...props }: AudioVisualizerProps) {
+  const {
+    isChatOpen,
+    audioVisualizerType,
+    audioVisualizerColor,
+    audioVisualizerColorShift,
+    audioVisualizerWaveLineWidth,
+    audioVisualizerGridRowCount,
+    audioVisualizerGridColumnCount,
+    audioVisualizerRadialBarCount,
+    audioVisualizerRadialRadius,
+    audioVisualizerBarCount,
+    ...motionProps
+  } = props;
+  void isChatOpen;
+  void audioVisualizerType;
+  void audioVisualizerColor;
+  void audioVisualizerColorShift;
+  void audioVisualizerWaveLineWidth;
+  void audioVisualizerGridRowCount;
+  void audioVisualizerGridColumnCount;
+  void audioVisualizerRadialBarCount;
+  void audioVisualizerRadialRadius;
+  void audioVisualizerBarCount;
+
   const { state } = useVoiceAssistant();
   const orbState = mapVoiceAssistantState(state);
 
   return (
-    <motion.div className={cn('flex flex-col items-center gap-3', className)} {...props}>
+    <motion.div className={cn('flex flex-col items-center gap-3', className)} {...motionProps}>
       <SarahOrb state={orbState} size="active" />
       <SarahOrbStatusChip state={orbState} />
     </motion.div>
