@@ -245,6 +245,15 @@
   }
 }
 
+@keyframes screenFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
 @keyframes pulse {
   0%,
   100% {
@@ -354,6 +363,10 @@
 
 .sarah-panel {
   animation: fadeIn 0.25s ease;
+}
+
+.sarah-active-screen {
+  animation: screenFadeIn 0.3s ease forwards;
 }
 
 .sarah-message {

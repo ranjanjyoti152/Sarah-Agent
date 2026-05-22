@@ -1,8 +1,9 @@
 'use client';
 
 import { useTheme } from 'next-themes';
+import { ConnectionState } from 'livekit-client';
 import { AnimatePresence, motion } from 'motion/react';
-import { useSessionContext } from '@livekit/components-react';
+import { useConnectionState, useSessionContext } from '@livekit/components-react';
 import type { AppConfig } from '@/app-config';
 import { AgentSessionView_01 } from '@/components/agents-ui/blocks/agent-session-view-01';
 import { ThemeToggle } from '@/components/app/theme-toggle';
@@ -34,17 +35,22 @@ interface ViewControllerProps {
 }
 
 export function ViewController({ appConfig }: ViewControllerProps) {
-  const { isConnected, start } = useSessionContext();
+  const session = useSessionContext();
+  const connectionState = useConnectionState(session.room);
   const { resolvedTheme } = useTheme();
+  const isConnected = connectionState === ConnectionState.Connected;
+  const isConnecting =
+    connectionState === ConnectionState.Connecting ||
+    connectionState === ConnectionState.Reconnecting ||
+    connectionState === ConnectionState.SignalReconnecting;
+  const statusText = isConnected ? 'Connected' : isConnecting ? 'Connecting...' : 'Ready';
 
   return (
     <div className="flex h-full flex-col bg-[var(--bg-primary)]">
       <header className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border)] bg-[var(--bg-primary)] px-5">
         <div className="flex items-center gap-2">
           <span className="text-sm font-medium text-[var(--text-primary)]">Sarah</span>
-          <span className="text-xs text-[var(--text-secondary)]">
-            {isConnected ? 'Connected' : 'Ready'}
-          </span>
+          <span className="text-xs text-[var(--text-secondary)]">{statusText}</span>
         </div>
         <ThemeToggle />
       </header>
@@ -56,8 +62,9 @@ export function ViewController({ appConfig }: ViewControllerProps) {
             <MotionWelcomeView
               key="welcome"
               {...VIEW_MOTION_PROPS}
+              state={isConnecting ? 'connecting' : 'idle'}
               startButtonText={appConfig.startButtonText}
-              onStartCall={start}
+              onStartCall={session.start}
             />
           )}
           {/* Session view */}
@@ -82,7 +89,7 @@ export function ViewController({ appConfig }: ViewControllerProps) {
               audioVisualizerRadialBarCount={appConfig.audioVisualizerRadialBarCount}
               audioVisualizerRadialRadius={appConfig.audioVisualizerRadialRadius}
               audioVisualizerWaveLineWidth={appConfig.audioVisualizerWaveLineWidth}
-              className="h-full"
+              className="sarah-active-screen h-full"
             />
           )}
         </AnimatePresence>

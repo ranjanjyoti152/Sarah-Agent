@@ -1,11 +1,13 @@
 'use client';
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ConnectionState } from 'livekit-client';
 import { ClipboardIcon, XIcon } from 'lucide-react';
 import { AnimatePresence, type MotionProps, motion } from 'motion/react';
 import {
   type ReceivedMessage,
   useAgent,
+  useConnectionState,
   useSessionContext,
   useSessionMessages,
 } from '@livekit/components-react';
@@ -495,11 +497,13 @@ export function AgentSessionView_01({
   const [chatOpen, setChatOpen] = useState(true);
   const scrollAreaRef = useRef<HTMLDivElement>(null);
   const { state: agentState } = useAgent();
+  const connectionState = useConnectionState(session.room);
+  const isRoomConnected = connectionState === ConnectionState.Connected;
   const taskOutput = useTaskOutput(messages);
   useSarahMemory({
     messages,
     roomName: session.room.name,
-    isConnected: session.isConnected,
+    isConnected: isRoomConnected,
   });
 
   const controls: AgentControlBarControls = {
@@ -592,7 +596,7 @@ export function AgentSessionView_01({
                 variant="livekit"
                 controls={controls}
                 isChatOpen={chatOpen}
-                isConnected={session.isConnected}
+                isConnected={isRoomConnected}
                 onDisconnect={session.end}
                 onIsChatOpenChange={setChatOpen}
               />
