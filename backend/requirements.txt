@@ -1,9 +1,9 @@
 fastapi==0.115.6
 uvicorn[standard]==0.34.0
 python-dotenv==1.0.1
-httpx==0.28.1
+google-genai>=2.6,<3
 certifi>=2024.2.2
 asyncpg==0.30.0
 livekit-api>=1.0.7,<2
-livekit-agents[google]~=1.5
+livekit-agents[google,images]~=1.5
 livekit-plugins-noise-cancellation~=0.2

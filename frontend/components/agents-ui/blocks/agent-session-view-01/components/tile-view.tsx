@@ -66,11 +66,33 @@ export function TileLayout({
     return undefined;
   }, [remoteParticipants]);
 
-  const isCameraEnabled = cameraTrack && !cameraTrack.publication.isMuted;
-  const isScreenShareEnabled = screenShareTrack && !screenShareTrack.publication.isMuted;
-  const primaryVideoTrack = isScreenShareEnabled
-    ? screenShareTrack
-    : remoteCameraTrack || agentVideoTrack;
+  const isCameraEnabled = Boolean(cameraTrack && !cameraTrack.publication.isMuted);
+  const isScreenShareEnabled = Boolean(screenShareTrack && !screenShareTrack.publication.isMuted);
+
+  // Predictable priority for the main tile: screen share > remote camera > agent
+  // video > the user's own camera. The orb (no primary) only shows when nothing is
+  // being shared.
+  let primaryVideoTrack: TrackReference | undefined;
+  let primaryKey: string;
+  if (isScreenShareEnabled) {
+    primaryVideoTrack = screenShareTrack;
+    primaryKey = 'screen-share';
+  } else if (remoteCameraTrack) {
+    primaryVideoTrack = remoteCameraTrack;
+    primaryKey = 'remote-video';
+  } else if (agentVideoTrack) {
+    primaryVideoTrack = agentVideoTrack;
+    primaryKey = 'agent-video';
+  } else if (isCameraEnabled) {
+    primaryVideoTrack = cameraTrack;
+    primaryKey = 'self-camera';
+  } else {
+    primaryVideoTrack = undefined;
+    primaryKey = 'agent';
+  }
+
+  // The local camera is a corner preview only when it isn't already the main tile.
+  const showCameraPip = isCameraEnabled && primaryKey !== 'self-camera';
   const animationDelay = chatOpen ? 0 : 0.15;
   const primaryWidth = primaryVideoTrack?.publication.dimensions?.width ?? 0;
   const primaryHeight = primaryVideoTrack?.publication.dimensions?.height ?? 0;
@@ -81,8 +103,8 @@ export function TileLayout({
         <AnimatePresence mode="popLayout">
           {primaryVideoTrack ? (
             <motion.div
-              key={isScreenShareEnabled ? 'screen-share' : 'remote-video'}
-              layoutId={isScreenShareEnabled ? 'screen-share' : 'remote-video'}
+              key={primaryKey}
+              layoutId={primaryKey}
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
@@ -90,10 +112,7 @@ export function TileLayout({
                 ...ANIMATION_TRANSITION,
                 delay: animationDelay,
               }}
-              className={cn(
-                'relative flex w-full max-w-3xl items-center justify-center overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-tertiary)]',
-                isScreenShareEnabled ? 'aspect-video' : 'aspect-video'
-              )}
+              className="relative flex aspect-video w-full max-w-3xl items-center justify-center overflow-hidden rounded-[var(--radius-lg)] border border-[var(--border)] bg-[var(--bg-tertiary)]"
             >
               {isScreenShareEnabled && (
                 <div className="sarah-status-chip absolute top-3 left-3 z-10 bg-[#2a1515] text-[#ff8a8a]">
@@ -105,7 +124,11 @@ export function TileLayout({
                 trackRef={primaryVideoTrack}
                 width={primaryWidth}
                 height={primaryHeight}
-                className="h-full w-full object-contain"
+                className={cn(
+                  'h-full w-full',
+                  // Screen shares keep their aspect; camera fills the frame.
+                  isScreenShareEnabled ? 'object-contain' : 'object-cover'
+                )}
               />
             </motion.div>
           ) : (
@@ -119,7 +142,7 @@ export function TileLayout({
                 ...ANIMATION_TRANSITION,
                 delay: animationDelay,
               }}
-              className="absolute top-10 left-1/2 h-[132px] w-[180px] -translate-x-1/2 md:top-12"
+              className="flex h-[132px] w-[180px] items-center justify-center"
             >
               <AudioVisualizer
                 key="audio-visualizer"
@@ -147,7 +170,7 @@ export function TileLayout({
         </AnimatePresence>
 
         <AnimatePresence>
-          {cameraTrack && isCameraEnabled && (
+          {showCameraPip && cameraTrack && (
             <motion.div
               key="camera-preview"
               layout="position"
@@ -159,7 +182,7 @@ export function TileLayout({
                 ...ANIMATION_TRANSITION,
                 delay: animationDelay,
               }}
-              className="absolute bottom-4 left-4 h-[90px] w-[160px] overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-tertiary)] md:left-8"
+              className="absolute right-4 bottom-4 aspect-video w-[160px] overflow-hidden rounded-[var(--radius-md)] border border-[var(--border)] bg-[var(--bg-tertiary)] shadow-lg md:right-8"
             >
               <VideoTrack
                 trackRef={cameraTrack}

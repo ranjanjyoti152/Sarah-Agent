@@ -10,7 +10,8 @@ interface UseSarahMemoryOptions {
 }
 
 export function useSarahMemory({ messages, roomName, isConnected }: UseSarahMemoryOptions) {
-  const savedMessageIds = useRef(new Set<string>());
+  const savedMessageTexts = useRef(new Map<string, string>());
+  const pendingRequests = useRef(new Set<Promise<void>>());
   const wasConnected = useRef(false);
   const lastRoomName = useRef<string | undefined>(undefined);
 
@@ -19,28 +20,46 @@ export function useSarahMemory({ messages, roomName, isConnected }: UseSarahMemo
   }, [roomName]);
 
   useEffect(() => {
+    savedMessageTexts.current.clear();
+    pendingRequests.current.clear();
+  }, [roomName]);
+
+  useEffect(() => {
     if (!roomName) return;
 
     messages.forEach((message) => {
-      if (!message.message.trim()) return;
+      const text = message.message.trim();
+      if (!text) return;
       if (message.from?.isLocal) return;
-      if (savedMessageIds.current.has(message.id)) return;
+      if (!message.id) return;
 
-      savedMessageIds.current.add(message.id);
-      fetch('/api/memory/turn', {
+      const lastSavedText = savedMessageTexts.current.get(message.id);
+      if (lastSavedText === text) return;
+
+      savedMessageTexts.current.set(message.id, text);
+
+      const request = fetch('/api/memory/turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           room_name: roomName,
           speaker: 'sarah',
-          text: message.message,
+          text,
           external_id: message.id,
           metadata: {
             source: 'frontend_session_messages',
             timestamp: message.timestamp,
           },
         }),
-      }).catch(() => undefined);
+        keepalive: true,
+      })
+        .then(() => undefined)
+        .catch(() => undefined)
+        .finally(() => {
+          pendingRequests.current.delete(request);
+        });
+
+      pendingRequests.current.add(request);
     });
   }, [messages, roomName]);
 
@@ -56,10 +75,20 @@ export function useSarahMemory({ messages, roomName, isConnected }: UseSarahMemo
     const resolvedRoomName = lastRoomName.current;
     if (!resolvedRoomName) return;
 
-    fetch('/api/memory/session/end', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ room_name: resolvedRoomName }),
-    }).catch(() => undefined);
+    const flushAndEnd = async () => {
+      const inflight = [...pendingRequests.current];
+      if (inflight.length > 0) {
+        await Promise.allSettled(inflight);
+      }
+
+      await fetch('/api/memory/session/end', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ room_name: resolvedRoomName }),
+        keepalive: true,
+      }).catch(() => undefined);
+    };
+
+    void flushAndEnd();
   }, [isConnected]);
 }

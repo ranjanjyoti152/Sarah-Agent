@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useMemo, useRef, useState } from 'react';
 import type { ReceivedMessage } from '@livekit/components-react';
 
 export interface LiveNotes {
@@ -162,7 +162,6 @@ export function useLiveNotes(messages: ReceivedMessage[]) {
       ).length,
     [messages]
   );
-  const lastMessageIsAgent = messages.at(-1)?.from?.isLocal === false;
 
   const generateNotes = useCallback(async () => {
     if (!transcript.trim()) return;
@@ -185,7 +184,7 @@ export function useLiveNotes(messages: ReceivedMessage[]) {
         const payload = await response.json().catch(() => ({}));
         const message =
           response.status === 429
-            ? 'OpenRouter rate limit reached. Notes will retry after more conversation.'
+            ? 'Rate limit reached. Try again in a moment.'
             : payload.error || payload.detail || 'Could not generate notes.';
         throw new Error(message);
       }
@@ -207,17 +206,6 @@ export function useLiveNotes(messages: ReceivedMessage[]) {
       setIsGenerating(false);
     }
   }, [agentTurnCount, transcript]);
-
-  useEffect(() => {
-    const newAgentTurns = agentTurnCount - lastGeneratedAgentTurns.current;
-    if (!lastMessageIsAgent || agentTurnCount < 2 || newAgentTurns < 2) return;
-
-    const timeout = window.setTimeout(() => {
-      generateNotes();
-    }, 900);
-
-    return () => window.clearTimeout(timeout);
-  }, [agentTurnCount, generateNotes, lastMessageIsAgent]);
 
   const notesText = useMemo(() => formatNotes(notes), [notes]);
   const hasNotes =

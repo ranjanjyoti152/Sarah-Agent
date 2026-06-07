@@ -1,8 +1,8 @@
 # Sarah - Real-Time Voice AI Assistant
 
-Sarah is a full-stack real-time voice assistant built with LiveKit, a Gemini Live voice agent, OpenRouter, FastAPI, Next.js, and PostgreSQL with pgvector.
+Sarah is a full-stack real-time voice assistant built with LiveKit, a Gemini Live voice agent, Google Gemini, FastAPI, Next.js, and PostgreSQL with pgvector.
 
-Talk to Sarah naturally using your microphone. She joins the LiveKit room as a voice agent, responds conversationally, streams live notes, remembers useful context across sessions, and can open a clean output panel for longer generated work like code, plans, drafts, or analysis.
+Talk to Sarah naturally using your microphone. She joins the LiveKit room as a voice agent, responds conversationally, and — on demand — pulls up panels on screen: session notes, live charts, and a browser of what she remembers about you. She remembers useful context across sessions with a short-term / long-term memory model.
 
 ## Features
 
@@ -13,37 +13,40 @@ Talk to Sarah naturally using your microphone. She joins the LiveKit room as a v
 - Claude-style dark interface with a reactive plasma orb avatar.
 - Connection-state driven idle, connecting, and active screens.
 - Live transcript from LiveKit conversation messages.
-- Streaming OpenRouter notes every two Sarah turns.
+- **Agent-driven, on-demand panels** — Sarah opens notes, charts, output, or the memory browser only when you ask, via function tools over a LiveKit data channel. A manual toolbar is also available.
 - Notes sections: key points, action items, questions asked, and summary.
+- Live charts (bar/line/area/pie) rendered with Recharts from data Sarah extracts.
+- Visual memory browser showing stored profile facts and past sessions.
 - Task output panel for long responses, code blocks, HTML, markdown, plans, and structured output.
 - Camera toggle, local preview, remote video support, and screen sharing.
-- Multi-layer memory backed by Docker PostgreSQL and pgvector.
-- FastAPI backend for LiveKit tokens, OpenRouter calls, and memory endpoints.
+- Human-brain memory: working (session), episodic (vector recall), and semantic (profile) tiers, backed by Docker PostgreSQL and pgvector.
+- All text generation on Google Gemini — notes, task output, and episodic summaries. No third-party LLM provider.
 
 ## Architecture
 
 ```text
 Browser / Next.js frontend
   - LiveKit React components
-  - Sarah orb, transcript, notes, output panel
+  - Sarah orb, transcript, on-demand panels (notes, chart, output, memory)
   - API proxies under /api/*
         |
         | /api/token, /api/notes, /api/output, /api/memory/*
-        v
+        v       ^ sarah.ui data channel: agent UI commands
 FastAPI backend
   - /get-token
   - /generate-notes-stream
   - /generate-task-output-stream
-  - /memory/*
+  - /memory/* (incl. /memory/browse)
         |
         +--> LiveKit Cloud for room tokens and agent dispatch
-        +--> OpenRouter for notes and task output
+        +--> Google Gemini for notes, task output, summaries, embeddings
         +--> PostgreSQL + pgvector for Sarah memory
 
 LiveKit Agent worker
   - backend/agent.py
   - joins dispatched LiveKit rooms as Sarah
   - uses Gemini Live through LiveKit's Google plugin
+  - function tools push UI commands to the frontend (sarah.ui topic)
   - reads and writes memory context
 ```
 
@@ -51,11 +54,11 @@ LiveKit Agent worker
 
 | Layer | Technology |
 | --- | --- |
-| Frontend | Next.js 15, React 19, Tailwind CSS, LiveKit React components |
+| Frontend | Next.js 15, React 19, Tailwind CSS, LiveKit React components, Recharts |
 | Voice transport | LiveKit Cloud |
 | Voice agent | LiveKit Agents Python framework |
 | Live model | Gemini Live via `livekit-plugins-google` |
-| Notes and output | OpenRouter chat completions with SSE streaming |
+| Notes and output | Google Gemini (`google-genai`) with SSE streaming |
 | Backend | Python, FastAPI, Uvicorn |
 | Memory | PostgreSQL 16, pgvector, asyncpg |
 | Local database | Docker Compose |
@@ -69,7 +72,8 @@ LiveKit Agent worker
 |   |-- server.py                # FastAPI token, notes, output, memory API
 |   |-- memory_service.py        # Postgres/pgvector memory service
 |   |-- migrations/
-|   |   `-- 001_memory.sql       # Memory schema and indexes
+|   |   |-- 001_memory.sql       # Memory schema and indexes
+|   |   `-- 002_embeddings.sql   # 384 -> 768-dim Gemini embedding migration
 |   `-- requirements.txt
 |-- frontend/
 |   |-- app/
@@ -92,8 +96,7 @@ LiveKit Agent worker
 - Python 3.10 or newer. Python 3.12 works for this project.
 - Docker Desktop or Docker Engine.
 - A LiveKit Cloud project.
-- A Google API key with Gemini access.
-- An OpenRouter API key.
+- A Google API key with Gemini access (used for voice, text generation, and embeddings).
 
 ## Environment Variables
 
@@ -110,26 +113,26 @@ LIVEKIT_URL=wss://your-app.livekit.cloud
 LIVEKIT_API_KEY=your_livekit_api_key
 LIVEKIT_API_SECRET=your_livekit_api_secret
 GOOGLE_API_KEY=your_gemini_api_key
-OPENROUTER_API_KEY=your_openrouter_api_key
 ```
 
 Recommended optional variables:
 
 ```bash
 GEMINI_LIVE_MODEL=gemini-3.1-flash-live-preview
+GEMINI_TEXT_MODEL=gemini-flash-latest
+GEMINI_EMBED_MODEL=gemini-embedding-001
 LIVEKIT_AGENT_NAME=Sarah
 AGENT_NAME=Sarah
 NEXT_PUBLIC_AGENT_NAME=Sarah
 CORS_ORIGINS=http://localhost:3000,http://localhost:3001,http://localhost:5173
-OPENROUTER_NOTES_MODEL=mistralai/mistral-7b-instruct:free
-OPENROUTER_TASK_MODEL=google/gemma-3-1b-it:free
-OPENROUTER_SITE_URL=http://localhost:3001
-OPENROUTER_APP_NAME=Sarah Voice Assistant
 API_BASE_URL=http://localhost:8000
 NEXT_PUBLIC_API_BASE_URL=http://localhost:8000
 DATABASE_URL=postgresql://sarah:sarah_password@localhost:5433/sarah_memory
 SARAH_DEFAULT_USER_ID=default
 ```
+
+`GEMINI_TEXT_MODEL` must be a text model (notes/output/summaries), not the realtime
+live model. `GEMINI_EMBED_MODEL` powers episodic semantic recall.
 
 Frontend local env:
 
@@ -137,7 +140,7 @@ Frontend local env:
 cp frontend/.env.example frontend/.env.local
 ```
 
-The frontend proxies requests to the backend through `API_BASE_URL` / `NEXT_PUBLIC_API_BASE_URL`, so the browser does not need your OpenRouter or LiveKit server secrets.
+The frontend proxies requests to the backend through `API_BASE_URL` / `NEXT_PUBLIC_API_BASE_URL`, so the browser does not need your Google or LiveKit server secrets.
 
 ## Getting API Keys
 
@@ -152,12 +155,7 @@ Google Gemini:
 1. Create a Google AI Studio API key.
 2. Set it as `GOOGLE_API_KEY`.
 3. Keep `GEMINI_LIVE_MODEL` set to the model you want the LiveKit Google plugin to use.
-
-OpenRouter:
-
-1. Create an OpenRouter key.
-2. Set it as `OPENROUTER_API_KEY`.
-3. Keep free-tier models in `OPENROUTER_NOTES_MODEL` and `OPENROUTER_TASK_MODEL` if you want to avoid paid usage.
+4. The same key powers text generation (`GEMINI_TEXT_MODEL`) and embeddings (`GEMINI_EMBED_MODEL`). No other LLM provider key is needed.
 
 ## Run Locally
 
@@ -275,12 +273,12 @@ Click `Start conversation`, allow microphone access, and Sarah should join the r
 | `GET` | `/health` | Backend health check |
 | `GET` | `/memory/health` | Memory database readiness |
 | `POST` | `/get-token` | Create a LiveKit participant token and dispatch Sarah |
-| `POST` | `/generate-notes` | Non-streaming notes generation |
-| `POST` | `/generate-notes-stream` | SSE notes generation through OpenRouter |
-| `POST` | `/generate-task-output-stream` | SSE task output generation through OpenRouter |
+| `POST` | `/generate-notes-stream` | SSE notes generation via Google Gemini |
+| `POST` | `/generate-task-output-stream` | SSE task output generation via Google Gemini |
 | `POST` | `/memory/session` | Create a memory session |
 | `POST` | `/memory/turn` | Save a user/Sarah/system conversation turn |
-| `GET` | `/memory/context` | Retrieve Sarah memory context |
+| `GET` | `/memory/context` | Retrieve Sarah memory context (formatted for the prompt) |
+| `GET` | `/memory/browse` | Structured memory snapshot for the memory browser UI |
 | `POST` | `/memory/session/end` | Promote session summary into episodic memory |
 | `POST` | `/memory/profile` | Add or update profile memory |
 | `DELETE` | `/memory/profile/{key}` | Mark a profile memory as ignored |
@@ -310,16 +308,19 @@ These routes run inside Next.js and proxy to FastAPI:
 | `POST` | `/api/token` | `/get-token` |
 | `POST` | `/api/notes` | `/generate-notes-stream` |
 | `POST` | `/api/output` | `/generate-task-output-stream` |
+| `GET` | `/api/memory/browse` | `/memory/browse` |
 | `POST` | `/api/memory/turn` | `/memory/turn` |
 | `POST` | `/api/memory/session/end` | `/memory/session/end` |
 
 ## Memory System
 
-Sarah's memory has three project-level layers:
+Sarah's memory mirrors a human brain — working memory plus long-term memory:
 
-- Short-term session memory: live conversation turns in `conversation_turns`.
-- Episodic memory: session summaries in `episodic_memory`, embedded into 384-dimensional vectors.
-- Semantic/profile memory: persistent user facts and preferences in `user_profile`.
+- Working (short-term): live conversation turns in `conversation_turns` and a rolling `live_summary` for the current session.
+- Episodic (long-term): abstracted session summaries in `episodic_memory`, embedded with Google Gemini into 768-dimensional vectors and recalled by semantic similarity (pgvector cosine).
+- Semantic/profile: persistent user facts and preferences in `user_profile`.
+
+Embeddings come from `GEMINI_EMBED_MODEL` (default `gemini-embedding-001`, truncated to 768 dims and L2-normalized), with a deterministic local hash fallback if the API is unavailable. Episodic summaries are abstracted by Gemini at session end. The 768-dim schema is applied by migration `002_embeddings.sql`.
 
 How it works:
 
@@ -331,11 +332,23 @@ How it works:
 
 Memory is optional at runtime. If the database is unavailable, the voice experience can still run, but memory endpoints return unavailable and Sarah will not persist context.
 
+## On-demand Panels
+
+Sarah controls the UI through LiveKit function tools — panels never open on their own. Each tool publishes a JSON command on the `sarah.ui` data channel; the frontend `useSarahUiCommands` hook routes it to `PanelManager`, which renders the matching overlay (all dismissible). A small manual toolbar can also open the notes, output, and memory panels.
+
+| Ask Sarah… | Tool | Panel |
+| --- | --- | --- |
+| "take a note of this session" | `take_session_note` | Notes |
+| "show me that as a bar chart" | `show_chart` | Recharts chart |
+| "write that out / show the code" | `show_task_output` | Output |
+| "what do you remember about me?" | `show_memory` | Memory browser |
+| "close that" | `close_panel` | — |
+
 ## Notes and Output Streaming
 
 Live notes use `/api/notes`, which proxies to `/generate-notes-stream`.
 
-The notes system asks OpenRouter to return raw JSON:
+The notes system asks Google Gemini to return raw JSON:
 
 ```json
 {
@@ -346,16 +359,16 @@ The notes system asks OpenRouter to return raw JSON:
 }
 ```
 
-The frontend parses the streamed JSON as tokens arrive and updates the notepad live. Notes are triggered after every two Sarah turns to avoid excessive API calls.
+The frontend parses the streamed JSON as tokens arrive and updates the notepad live. Notes generate on demand — when Sarah calls `take_session_note` or you open the panel from the toolbar — not on a turn timer.
 
-Task output uses `/api/output`, which proxies to `/generate-task-output-stream`. It is intended for longer responses, code, HTML, markdown, and structured work.
+Task output uses `/api/output`, which proxies to `/generate-task-output-stream`. It is intended for longer responses, code, HTML, markdown, and structured work, opened via `show_task_output`.
 
 ## Useful Commands
 
 Backend syntax check:
 
 ```bash
-python3 -m py_compile backend/server.py backend/agent.py
+python3 -m py_compile backend/server.py backend/agent.py backend/memory_service.py
 ```
 
 Frontend type check:
@@ -423,7 +436,7 @@ NEXT_PUBLIC_AGENT_NAME=Sarah
 
 ### Notes do not update
 
-Check `OPENROUTER_API_KEY`, `OPENROUTER_NOTES_MODEL`, and backend logs. If OpenRouter returns a rate limit, the frontend shows a notes error and retries after more conversation.
+Check `GOOGLE_API_KEY`, `GEMINI_TEXT_MODEL`, and backend logs. If Gemini returns an error or rate limit, the panel shows a notes error. Note that notes now open on demand (ask Sarah to take a note, or use the toolbar) rather than automatically.
 
 ### Memory is unavailable
 
@@ -470,7 +483,7 @@ Then restart the frontend.
 ## Security Notes
 
 - Never commit `.env`, `.env.local`, or real API keys.
-- Keep LiveKit API secrets and OpenRouter keys only on the server side.
+- Keep LiveKit API secrets and the Google API key only on the server side.
 - The browser talks to Next.js proxy routes, not directly to secret-bearing backend services.
 - For deployment, restrict `CORS_ORIGINS` to your real frontend domain.
 - Rotate keys immediately if a secret is accidentally exposed.
@@ -495,5 +508,5 @@ Make sure the deployed frontend origin is included in `CORS_ORIGINS`, and make s
 | Database URL | `postgresql://sarah:sarah_password@localhost:5433/sarah_memory` |
 | Agent name | `Sarah` |
 | Gemini Live model | `gemini-3.1-flash-live-preview` |
-| Notes model | `mistralai/mistral-7b-instruct:free` |
-| Task output model | `google/gemma-3-1b-it:free` |
+| Gemini text model | `gemini-flash-latest` |
+| Gemini embedding model | `gemini-embedding-001` (768-dim) |

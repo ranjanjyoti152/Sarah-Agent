@@ -4,12 +4,14 @@ import time
 from contextlib import asynccontextmanager
 from typing import Any, AsyncIterator, Optional
 
-import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from google import genai
+from google.genai import types
 
 from livekit import api
 
@@ -18,13 +20,10 @@ load_dotenv(".env")
 
 import memory_service
 
-OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
+# Text generation runs on Google Gemini (same GOOGLE_API_KEY as the voice agent).
+# GEMINI_TEXT_MODEL must be a text model, NOT the realtime/live voice model.
+GEMINI_TEXT_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-flash-latest")
 DEFAULT_USER_ID = os.getenv("SARAH_DEFAULT_USER_ID", "default")
-NOTES_SYSTEM_PROMPT = (
-    "You are a smart note-taker. From this conversation transcript, extract: "
-    "1) Key Points 2) Action Items 3) Questions Asked 4) A 3-sentence summary. "
-    "Format as clean structured text."
-)
 STREAMING_NOTES_SYSTEM_PROMPT = (
     "You are a precise note-taker. From the conversation transcript given, extract "
     "and return ONLY a JSON object with these exact keys: keyPoints (array of strings), "
@@ -72,10 +71,6 @@ class TokenResponse(BaseModel):
 
 class NotesRequest(BaseModel):
     transcript: str = Field(..., min_length=1)
-
-
-class NotesResponse(BaseModel):
-    notes: str
 
 
 class TaskOutputRequest(BaseModel):
@@ -293,6 +288,26 @@ async def get_memory_context(
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+@app.get("/memory/browse")
+async def browse_memory(
+    query: str = "",
+    session_id: Optional[str] = None,
+    room_name: Optional[str] = None,
+    user_id: str = DEFAULT_USER_ID,
+    limit: int = 8,
+):
+    try:
+        return await memory_service.get_memory_snapshot(
+            query=query,
+            session_id=session_id,
+            room_name=room_name,
+            user_id=user_id,
+            limit=limit,
+        )
+    except memory_service.MemoryUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
 @app.post("/memory/session/end")
 async def end_memory_session(request: MemoryEndSessionRequest):
     try:
@@ -329,113 +344,51 @@ async def forget_memory_profile(key: str, user_id: str = DEFAULT_USER_ID):
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
-@app.post("/generate-notes", response_model=NotesResponse)
-async def generate_notes(request: NotesRequest):
-    api_key = os.getenv("OPENROUTER_API_KEY")
+def _gemini_client() -> genai.Client:
+    api_key = os.getenv("GOOGLE_API_KEY")
     if not api_key:
-        raise HTTPException(status_code=500, detail="Missing OPENROUTER_API_KEY.")
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "http://localhost:3001"),
-        "X-Title": os.getenv("OPENROUTER_APP_NAME", "Real-Time Voice AI Assistant"),
-    }
-    payload = {
-        "model": os.getenv("OPENROUTER_NOTES_MODEL", "mistralai/mistral-7b-instruct:free"),
-        "messages": [
-            {"role": "system", "content": NOTES_SYSTEM_PROMPT},
-            {"role": "user", "content": request.transcript},
-        ],
-        "temperature": 0.2,
-        "max_tokens": 900,
-    }
-
-    try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(OPENROUTER_URL, headers=headers, json=payload)
-    except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail="OpenRouter request failed.") from exc
-
-    if response.status_code == 429:
-        raise HTTPException(status_code=429, detail="OpenRouter rate limit reached.")
-    if response.status_code >= 400:
-        raise HTTPException(status_code=response.status_code, detail=response.text)
-
-    data = response.json()
-    notes = data.get("choices", [{}])[0].get("message", {}).get("content", "").strip()
-    if not notes:
-        raise HTTPException(status_code=502, detail="OpenRouter returned an empty notes response.")
-
-    return NotesResponse(notes=notes)
-
-
-def _openrouter_headers() -> dict[str, str]:
-    api_key = os.getenv("OPENROUTER_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="Missing OPENROUTER_API_KEY.")
-
-    return {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json",
-        "HTTP-Referer": os.getenv("OPENROUTER_SITE_URL", "http://localhost:3001"),
-        "X-Title": os.getenv("OPENROUTER_APP_NAME", "Sarah Voice Assistant"),
-    }
+        raise HTTPException(status_code=500, detail="Missing GOOGLE_API_KEY.")
+    return genai.Client(api_key=api_key)
 
 
 def _sse_payload(event: str, data: Any) -> str:
     return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
 
-async def _stream_openrouter_chat(payload: dict[str, Any]) -> AsyncIterator[str]:
+async def _stream_gemini_chat(
+    *,
+    system_prompt: str,
+    user_content: str,
+    temperature: float,
+    max_tokens: int,
+) -> AsyncIterator[str]:
     try:
-        headers = _openrouter_headers()
+        client = _gemini_client()
     except HTTPException as exc:
         yield _sse_payload("error", {"detail": exc.detail})
         return
 
+    config = types.GenerateContentConfig(
+        system_instruction=system_prompt,
+        temperature=temperature,
+        max_output_tokens=max_tokens,
+        # Notes/output are direct extraction tasks; disable "thinking" so the token
+        # budget produces visible output instead of being spent on hidden reasoning.
+        thinking_config=types.ThinkingConfig(thinking_budget=0),
+    )
+
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=10.0)) as client:
-            async with client.stream(
-                "POST",
-                OPENROUTER_URL,
-                headers=headers,
-                json={**payload, "stream": True},
-            ) as response:
-                if response.status_code == 429:
-                    yield _sse_payload("error", {"detail": "OpenRouter rate limit reached."})
-                    return
-                if response.status_code >= 400:
-                    detail = await response.aread()
-                    yield _sse_payload(
-                        "error",
-                        {"detail": detail.decode("utf-8", errors="ignore") or "OpenRouter error."},
-                    )
-                    return
-
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line.removeprefix("data:").strip()
-                    if not data:
-                        continue
-                    if data == "[DONE]":
-                        break
-
-                    try:
-                        chunk = json.loads(data)
-                    except json.JSONDecodeError:
-                        continue
-
-                    token = (
-                        chunk.get("choices", [{}])[0]
-                        .get("delta", {})
-                        .get("content", "")
-                    )
-                    if token:
-                        yield _sse_payload("token", token)
-    except httpx.HTTPError:
-        yield _sse_payload("error", {"detail": "OpenRouter request failed."})
+        stream = await client.aio.models.generate_content_stream(
+            model=GEMINI_TEXT_MODEL,
+            contents=user_content,
+            config=config,
+        )
+        async for chunk in stream:
+            token = getattr(chunk, "text", "") or ""
+            if token:
+                yield _sse_payload("token", token)
+    except Exception:
+        yield _sse_payload("error", {"detail": "Gemini request failed."})
         return
 
     yield _sse_payload("done", "[DONE]")
@@ -443,19 +396,15 @@ async def _stream_openrouter_chat(payload: dict[str, Any]) -> AsyncIterator[str]
 
 @app.post("/generate-notes-stream")
 async def generate_notes_stream(request: NotesRequest):
-    payload = {
-        "model": os.getenv("OPENROUTER_NOTES_MODEL", "mistralai/mistral-7b-instruct:free"),
-        "messages": [
-            {"role": "system", "content": STREAMING_NOTES_SYSTEM_PROMPT},
-            {
-                "role": "user",
-                "content": f"Conversation transcript:\n{request.transcript}",
-            },
-        ],
-        "temperature": 0.1,
-        "max_tokens": 900,
-    }
-    return StreamingResponse(_stream_openrouter_chat(payload), media_type="text/event-stream")
+    return StreamingResponse(
+        _stream_gemini_chat(
+            system_prompt=STREAMING_NOTES_SYSTEM_PROMPT,
+            user_content=f"Conversation transcript:\n{request.transcript}",
+            temperature=0.1,
+            max_tokens=900,
+        ),
+        media_type="text/event-stream",
+    )
 
 
 @app.post("/generate-task-output-stream")
@@ -466,16 +415,13 @@ async def generate_task_output_stream(request: TaskOutputRequest):
         f"Conversation transcript:\n{request.transcript}\n\n"
         f"Latest Sarah response:\n{request.agent_response or ''}"
     )
-    payload = {
-        "model": os.getenv(
-            "OPENROUTER_TASK_MODEL",
-            os.getenv("OPENROUTER_NOTES_MODEL", "google/gemma-3-1b-it:free"),
+    return StreamingResponse(
+        _stream_gemini_chat(
+            system_prompt=TASK_OUTPUT_SYSTEM_PROMPT,
+            user_content=user_content,
+            temperature=0.2,
+            max_tokens=2200,
         ),
-        "messages": [
-            {"role": "system", "content": TASK_OUTPUT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.2,
-        "max_tokens": 2200,
-    }
-    return StreamingResponse(_stream_openrouter_chat(payload), media_type="text/event-stream")
+        media_type="text/event-stream",
+    )
+

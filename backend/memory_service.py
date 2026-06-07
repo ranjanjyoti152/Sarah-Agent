@@ -8,8 +8,15 @@ from typing import Any, Optional
 from uuid import UUID
 
 import asyncpg
+from google import genai
+from google.genai import types
 
-EMBEDDING_DIM = 384
+# Episodic recall uses Google Gemini embeddings (gemini-embedding-001) truncated to
+# 768 dims. embed_text() falls back to a deterministic local hash vector of the same
+# dimension if the embedding API is unavailable, so memory stays best-effort.
+EMBEDDING_DIM = 768
+EMBED_MODEL = os.getenv("GEMINI_EMBED_MODEL", "gemini-embedding-001")
+SUMMARY_MODEL = os.getenv("GEMINI_TEXT_MODEL", "gemini-flash-latest")
 DEFAULT_USER_ID = "default"
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -19,6 +26,18 @@ MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 
 _pool: asyncpg.Pool | None = None
 _pool_loop: asyncio.AbstractEventLoop | None = None
+_genai: genai.Client | None = None
+
+
+def _genai_client() -> genai.Client | None:
+    """Lazily build a shared Gemini client, or None if no API key is configured."""
+    global _genai
+    if _genai is None:
+        api_key = os.getenv("GOOGLE_API_KEY")
+        if not api_key:
+            return None
+        _genai = genai.Client(api_key=api_key)
+    return _genai
 
 
 class MemoryUnavailable(RuntimeError):
@@ -159,14 +178,24 @@ async def save_turn(
         return turn_id
 
 
-async def get_memory_context(
+async def get_memory_snapshot(
     *,
     query: str = "",
     session_id: Optional[str | UUID] = None,
     room_name: Optional[str] = None,
     user_id: str = DEFAULT_USER_ID,
     limit: int = 5,
-) -> str:
+) -> dict[str, Any]:
+    """Assemble Sarah's three memory tiers as structured data:
+
+    - SEMANTIC: stable profile facts (user_profile).
+    - EPISODIC: long-term session memories, ranked by vector similarity when a
+      query is given, else by recency.
+    - WORKING: the current session's live summary.
+
+    Both the prompt context (get_memory_context) and the UI memory browser build
+    on this so they never drift apart.
+    """
     await ensure_ready()
     pool = await get_pool()
     async with pool.acquire() as conn:
@@ -181,7 +210,6 @@ async def get_memory_context(
             user_id,
         )
 
-        memory_rows = []
         if query.strip():
             memory_rows = await conn.fetch(
                 """
@@ -193,7 +221,7 @@ async def get_memory_context(
                 LIMIT $3
                 """,
                 user_id,
-                _vector_literal(embed_text(query)),
+                _vector_literal(await embed_text(query)),
                 limit,
             )
         else:
@@ -225,9 +253,9 @@ async def get_memory_context(
             )
             session_summary = row["live_summary"] if row else ""
 
-    return format_memory_context(
-        profile={row["key"]: row["value"] for row in profile_rows},
-        episodic=[
+    return {
+        "profile": [{"key": row["key"], "value": row["value"]} for row in profile_rows],
+        "episodic": [
             {
                 "date": row["created_at"].date().isoformat(),
                 "topic": row["topic"],
@@ -236,7 +264,29 @@ async def get_memory_context(
             }
             for row in memory_rows
         ],
-        session_summary=session_summary,
+        "session_summary": session_summary,
+    }
+
+
+async def get_memory_context(
+    *,
+    query: str = "",
+    session_id: Optional[str | UUID] = None,
+    room_name: Optional[str] = None,
+    user_id: str = DEFAULT_USER_ID,
+    limit: int = 5,
+) -> str:
+    snapshot = await get_memory_snapshot(
+        query=query,
+        session_id=session_id,
+        room_name=room_name,
+        user_id=user_id,
+        limit=limit,
+    )
+    return format_memory_context(
+        profile={item["key"]: item["value"] for item in snapshot["profile"]},
+        episodic=snapshot["episodic"],
+        session_summary=snapshot["session_summary"],
     )
 
 
@@ -281,10 +331,9 @@ async def end_session(
             return None
 
         transcript = "\n".join(f"{row['speaker']}: {row['text']}" for row in rows)
-        topic = _topic_from_rows(rows)
-        summary = _summarize_transcript(transcript)
+        topic, summary = await _abstract_session(transcript, fallback_topic=_topic_from_rows(rows))
         emotional_tone = _detect_emotional_tone(transcript)
-        embedding = _vector_literal(embed_text(f"{topic}\n{summary}"))
+        embedding = _vector_literal(await embed_text(f"{topic}\n{summary}"))
         memory_row = await conn.fetchrow(
             """
             INSERT INTO episodic_memory(user_id, session_id, topic, summary, emotional_tone, key_facts_learned, embedding)
@@ -399,7 +448,7 @@ async def _apply_profile_updates(
         return
 
     patterns = [
-        ("name", r"\bmy name is ([A-Za-z][A-Za-z\s'-]{1,60})"),
+        ("name", r"\bmy name is ([A-Za-z][A-Za-z'-]*(?:\s+[A-Za-z][A-Za-z'-]*){0,2})(?=[\s,.?!]|$)"),
         ("age", r"\bi am (\d{1,3}) years old\b"),
         ("age", r"\bi'm (\d{1,3}) years old\b"),
         ("location", r"\bi live in ([A-Za-z][A-Za-z\s,.-]{1,80})"),
@@ -415,11 +464,16 @@ async def _apply_profile_updates(
     for key, pattern in patterns:
         match = re.search(pattern, text, flags=re.IGNORECASE)
         if match:
+            value = _clean_memory_value(match.group(1))
+            # Guard the name slot: "my name is what I want it to be" must not
+            # overwrite the user's actual name with conversational filler.
+            if key == "name" and not _looks_like_name(value):
+                continue
             await _upsert_profile(
                 conn,
                 user_id=user_id,
                 key=key,
-                value=_clean_memory_value(match.group(1)),
+                value=value,
                 confidence=0.82,
                 source_turn_id=source_turn_id,
             )
@@ -486,7 +540,38 @@ async def _update_live_summary(conn: asyncpg.Connection, session_id: UUID) -> No
     )
 
 
-def embed_text(text: str) -> list[float]:
+async def embed_text(text: str) -> list[float]:
+    """Embed text with Gemini for semantic recall, falling back to a local hash vector.
+
+    The Gemini API key is shared with the voice agent. gemini-embedding-001 is not
+    L2-normalized when output_dimensionality < 3072, so we normalize here to keep
+    pgvector cosine distance well-behaved.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return [0.0] * EMBEDDING_DIM
+
+    client = _genai_client()
+    if client is not None:
+        try:
+            response = await client.aio.models.embed_content(
+                model=EMBED_MODEL,
+                contents=clean,
+                config=types.EmbedContentConfig(
+                    output_dimensionality=EMBEDDING_DIM,
+                    task_type="SEMANTIC_SIMILARITY",
+                ),
+            )
+            values = list(response.embeddings[0].values)
+            if values:
+                return _normalize(values)
+        except Exception:
+            pass
+
+    return _hash_embed(clean)
+
+
+def _hash_embed(text: str) -> list[float]:
     tokens = re.findall(r"[a-z0-9']+", text.lower())
     vector = [0.0] * EMBEDDING_DIM
     if not tokens:
@@ -496,8 +581,12 @@ def embed_text(text: str) -> list[float]:
         index = int.from_bytes(digest[:4], "big") % EMBEDDING_DIM
         sign = 1.0 if digest[4] % 2 == 0 else -1.0
         vector[index] += sign
-    magnitude = sum(value * value for value in vector) ** 0.5 or 1.0
-    return [round(value / magnitude, 6) for value in vector]
+    return _normalize(vector)
+
+
+def _normalize(values: list[float]) -> list[float]:
+    magnitude = sum(value * value for value in values) ** 0.5 or 1.0
+    return [round(value / magnitude, 6) for value in values]
 
 
 def _vector_literal(values: list[float]) -> str:
@@ -520,6 +609,43 @@ def _summarize_transcript(transcript: str) -> str:
     return compact[:680].rsplit(" ", 1)[0] + "..."
 
 
+async def _abstract_session(transcript: str, *, fallback_topic: str) -> tuple[str, str]:
+    """Promote a finished session into a long-term memory: a short topic + abstracted
+    summary generated by Gemini. Falls back to truncation if the model is unavailable.
+    """
+    compact = re.sub(r"\s+", " ", transcript).strip()
+    if not compact:
+        return fallback_topic, ""
+
+    client = _genai_client()
+    if client is not None:
+        try:
+            response = await client.aio.models.generate_content(
+                model=SUMMARY_MODEL,
+                contents=(
+                    "Summarize this voice conversation for long-term memory. Return raw JSON "
+                    'only: {"topic": "<=6 word label", "summary": "2-3 sentence abstraction of '
+                    'what the user cares about, decisions, and any durable facts"}.\n\n'
+                    f"Transcript:\n{compact}"
+                ),
+                config=types.GenerateContentConfig(
+                    temperature=0.2,
+                    max_output_tokens=400,
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
+            )
+            data = json.loads(response.text)
+            topic = _clean_memory_value(str(data.get("topic", "")))[:120] or fallback_topic
+            summary = re.sub(r"\s+", " ", str(data.get("summary", ""))).strip()
+            if summary:
+                return topic, summary
+        except Exception:
+            pass
+
+    return fallback_topic, _summarize_transcript(compact)
+
+
 def _detect_emotional_tone(text: str) -> str:
     lowered = text.lower()
     if any(word in lowered for word in ["stressed", "overwhelmed", "frustrated", "stuck", "worried"]):
@@ -538,3 +664,20 @@ def _normalize_key(value: str) -> str:
 
 def _clean_memory_value(value: str) -> str:
     return re.sub(r"\s+", " ", value).strip(" .,!?:;")
+
+
+_NAME_STOPWORDS = {
+    "what", "whatever", "going", "gonna", "not", "the", "a", "an", "my", "your",
+    "his", "her", "it", "that", "this", "just", "really", "actually", "kind",
+    "sort", "like", "you", "me", "we", "they", "to", "be",
+}
+
+
+def _looks_like_name(value: str) -> bool:
+    """Reject conversational filler captured by the loose 'my name is ...' pattern."""
+    words = value.split()
+    if not 1 <= len(words) <= 3:
+        return False
+    if any(word.lower() in _NAME_STOPWORDS for word in words):
+        return False
+    return all(re.fullmatch(r"[A-Za-z][A-Za-z'-]*", word) for word in words)
